@@ -16,6 +16,7 @@ API cliente-servidor fechada para execução remota do motor **SPHY V2 Bare-Meta
 | `sphy_v2_baremetal_server.c` | Servidor HTTP mínimo em C99/POSIX, autenticação Bearer com SHA-256 em tempo constante, motor SPHY V2 zero-heap e emissão do CSV certificado. |
 | `sphy_v2_baremetal_panel.html` | Painel web local em arquivo único (HTML/CSS/JS sem frameworks) para configurar parâmetros, informar token/auditor e baixar o CSV. |
 | `audit_sphy_v2_baremetal.py` | Auditor Python zero-math: valida cadeia SHA-256 (`.8f`), `auditor_name`, `utc_timestamp`, monotonicidade de `atomic_ts_ns`, `zero_heap`/`heap_delta_bytes` e imprime o relatório completo. Usa apenas biblioteca padrão. |
+| `admin.py` | Administrador local de tokens (criar/listar/revogar) via HTTPS usando `X-Admin-Key`, sem necessidade de SSH ao servidor. |
 | `sphy_v2_baremetal.service` | Unit systemd de produção. |
 | `manage_sphy_v2_baremetal` | Gerenciador de serviço e tokens (start/stop/restart/status/logs, emitir/listar/revogar tokens). |
 | `README.md` | Esta documentação. |
@@ -81,6 +82,33 @@ O servidor recarrega o arquivo automaticamente quando detecta alteração de `mt
 
 Pelo gerenciador: `./manage_sphy_v2_baremetal issue-token avaliador 24`.
 
+### Administração remota pelo `admin.py` (PC local)
+
+O servidor aceita rotas administrativas protegidas pelo cabeçalho `X-Admin-Key`, comparado em tempo constante contra o SHA-256 armazenado em `/var/lib/sphy/sphy_v2_baremetal_admin.sha256` (modo `600`). A chave em claro fica apenas no PC local (`~/.config/sphy_v2_baremetal/admin.key`, modo `600`).
+
+```bash
+python3 admin.py                         # menu interativo
+python3 admin.py issue --client-id avaliador --ttl-hours 24
+python3 admin.py list
+python3 admin.py revoke --client-id avaliador
+python3 admin.py revoke --token sphy2_...
+python3 admin.py health
+```
+
+A URL padrão é `https://harpiaq.cloud-ip.cc/api/sphy_v2_baremetal`; pode ser alterada com `--url` ou `SPHY_V2_API_URL`. A chave administrativa pode ser passada por `--admin-key`, `SPHY_V2_ADMIN_KEY` ou arquivo (`--admin-key-file` / `SPHY_V2_ADMIN_KEY_FILE`).
+
+Para provisionar no servidor (somente o hash é gravado):
+
+```bash
+# no PC local: gere a chave e guarde em ~/.config/sphy_v2_baremetal/admin.key (chmod 600)
+python3 -c 'import secrets; print("sphyadm_" + secrets.token_hex(32))'
+
+# no servidor: grave apenas o SHA-256 da chave
+printf '%s' 'CHAVE_ADMIN' | sha256sum | cut -d' ' -f1 \
+  | sudo tee /var/lib/sphy/sphy_v2_baremetal_admin.sha256 >/dev/null
+sudo chmod 600 /var/lib/sphy/sphy_v2_baremetal_admin.sha256
+```
+
 ---
 
 ## Endpoints
@@ -92,6 +120,9 @@ Pelo gerenciador: `./manage_sphy_v2_baremetal issue-token avaliador 24`.
 | `GET` | `/v1/me` | sim | Identidade do token (`client_id`, escopo, expiração). |
 | `POST` | `/generate` | sim | Gera dataset via corpo JSON e retorna CSV. |
 | `GET` | `/generate?...` | sim | Gera dataset via query string e retorna CSV. |
+| `POST` | `/admin/issue` | `X-Admin-Key` | Cria token (`client_id`, `ttl_hours`) e retorna o token uma única vez. |
+| `GET` | `/admin/list` | `X-Admin-Key` | Lista tokens (sem expor hashes completos). |
+| `POST` | `/admin/revoke` | `X-Admin-Key` | Revoga por `client_id` ou `token`. |
 | `OPTIONS` | `*` | não | Preflight CORS para uso do painel local. |
 
 Aliases de geração: `/v1/generate`, `/simulate`, `/v1/simulate`, `/api/generate`.

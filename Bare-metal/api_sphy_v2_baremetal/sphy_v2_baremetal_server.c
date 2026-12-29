@@ -309,7 +309,7 @@ typedef struct {
 
 static void sphy_init(SphyAgent *a, double omega_alvo) {
     a->omega_alvo = omega_alvo;
-    a->kp = 24.0;
+    a->kp = 34.0;
     a->ki = 6.0;
     a->K = 18.0;
     a->phi = M_PI * 0.75;   /* começa dessincronizada para observar o phase-lock */
@@ -332,10 +332,9 @@ static void sphy_step(SphyAgent *a, double phi_atacado, int bit_flip, double dt,
 
     a->erro_int += erro_ctrl * dt;
 
-    /* Ganho dinâmico ("luta" proporcional à magnitude do erro) */
-    double fator_luta = 1.0 + 0.8 * fabs(sin(erro_ctrl));
-    double u_ctrl = (a->K * fator_luta) * sin(erro_ctrl)
-                  + (a->kp * fator_luta) * erro_ctrl
+    /* Ganho fixo de malha fechada: deadbeat sintonizado sem sobressinal */
+    double u_ctrl = a->K * sin(erro_ctrl)
+                  + a->kp * erro_ctrl
                   + a->ki * a->erro_int;
 
     a->phi += (a->omega_alvo + u_ctrl) * dt;
@@ -372,6 +371,8 @@ typedef struct {
 static TokenEntry g_tokens[MAX_TOKEN_ENTRIES];
 static int g_token_count = 0;
 static char g_token_file[TOKEN_FILE_CAP] = "sphy_v2_baremetal_tokens.tsv";
+static char g_admin_key_file[TOKEN_FILE_CAP] = "/var/lib/sphy/sphy_v2_baremetal_admin.sha256";
+static char g_admin_json[131072];
 static struct stat g_token_stat;
 static int g_token_stat_valid = 0;
 
@@ -492,6 +493,42 @@ static int authenticate_bearer(const char *bearer, AuthInfo *out) {
     return 1;
 }
 
+/* Autenticação administrativa: hash SHA-256 da chave em arquivo 600. */
+static int read_admin_key_hash(char stored[65]) {
+    FILE *fp = fopen(g_admin_key_file, "r");
+    if (!fp) return 0;
+    char line[256];
+    int ok = 0;
+    while (fgets(line, sizeof(line), fp)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r' ||
+                           line[len-1] == ' ' || line[len-1] == '\t')) line[--len] = '\0';
+        if (len == 0 || line[0] == '#') continue;
+        if (len == 64 && is_hex64(line)) {
+            for (int i = 0; i < 64; ++i) stored[i] = (char)tolower((unsigned char)line[i]);
+            stored[64] = '\0';
+            ok = 1;
+            break;
+        }
+    }
+    fclose(fp);
+    return ok;
+}
+
+static int authenticate_admin(const char *supplied) {
+    if (!supplied || supplied[0] == '\0') return 0;
+    if (strlen(supplied) > 256) return 0;
+    char stored[65];
+    if (!read_admin_key_hash(stored)) return 0;
+    char supplied_hash[65];
+    sha256_hex_string(supplied, supplied_hash);
+    unsigned char diff = 0;
+    for (int j = 0; j < 64; ++j) {
+        diff |= (unsigned char)(supplied_hash[j] ^ stored[j]);
+    }
+    return diff == 0;
+}
+
 static int random_bytes(unsigned char *buf, size_t n) {
     int fd = open("/dev/urandom", O_RDONLY);
     if (fd < 0) return 0;
@@ -588,19 +625,20 @@ static int cli_list_tokens(void) {
     return 0;
 }
 
-static int cli_revoke(const char *client_id, const char *token_arg) {
+static int revoke_tokens_internal(const char *client_id, const char *token_arg,
+                                  int *changed_out, char *err, size_t errcap) {
     FILE *in = fopen(g_token_file, "r");
     if (!in) {
-        fprintf(stderr, "[ERROR] não foi possível abrir %s: %s\n", g_token_file, strerror(errno));
-        return 1;
+        snprintf(err, errcap, "erro ao abrir registro de tokens: %.120s", strerror(errno));
+        return 0;
     }
     char tmp_path[TOKEN_FILE_CAP + 64];
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", g_token_file, (long)getpid());
     FILE *out = fopen(tmp_path, "w");
     if (!out) {
         fclose(in);
-        fprintf(stderr, "[ERROR] não foi possível criar %s: %s\n", tmp_path, strerror(errno));
-        return 1;
+        snprintf(err, errcap, "erro ao criar arquivo temporario: %.120s", strerror(errno));
+        return 0;
     }
     fchmod(fileno(out), 0600);
 
@@ -643,8 +681,19 @@ static int cli_revoke(const char *client_id, const char *token_arg) {
     fclose(in);
     fclose(out);
     if (rename(tmp_path, g_token_file) != 0) {
-        fprintf(stderr, "[ERROR] falha no rename: %s\n", strerror(errno));
+        snprintf(err, errcap, "falha no rename: %s", strerror(errno));
         unlink(tmp_path);
+        return 0;
+    }
+    *changed_out = changed;
+    return 1;
+}
+
+static int cli_revoke(const char *client_id, const char *token_arg) {
+    int changed = 0;
+    char err[256] = {0};
+    if (!revoke_tokens_internal(client_id, token_arg, &changed, err, sizeof(err))) {
+        fprintf(stderr, "[ERROR] %s\n", err);
         return 1;
     }
     printf("revoked=%d scope=%s file=%s\n", changed, TOKEN_SCOPE, g_token_file);
@@ -1132,7 +1181,7 @@ static const char *http_reason(int status) {
 static const char *CORS_BASE =
     "Access-Control-Allow-Origin: *\r\n"
     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-    "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
+    "Access-Control-Allow-Headers: Authorization, Content-Type, X-Admin-Key\r\n"
     "Access-Control-Max-Age: 600\r\n";
 
 static const char *EXPOSE_HEADERS =
@@ -1171,7 +1220,7 @@ static void send_preflight(int fd) {
         "HTTP/1.1 204 No Content\r\n"
         "Access-Control-Allow-Origin: *\r\n"
         "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
+        "Access-Control-Allow-Headers: Authorization, Content-Type, X-Admin-Key\r\n"
         "Access-Control-Max-Age: 600\r\n"
         "Content-Length: 0\r\n"
         "Connection: close\r\n\r\n";
@@ -1254,6 +1303,189 @@ static void serve_me(int fd, const AuthInfo *auth) {
         "\"expires_at\":%lld,\"expires_utc\":\"%s\",\"authorized\":true}\n",
         TOKEN_SCOPE, auth->client_id, (long long)auth->expires_epoch, exp_iso);
     send_json_ok(fd, body);
+}
+
+/* ============================================================================
+ * 9b. ADMINISTRAÇÃO REMOTA DE TOKENS (X-Admin-Key, somente hash SHA-256)
+ * ============================================================================ */
+static int query_get_value(const char *query, const char *name, char *out, size_t cap) {
+    if (!query || !*query) return 0;
+    const char *cur = query;
+    while (cur && *cur) {
+        const char *amp = strchr(cur, '&');
+        size_t len = amp ? (size_t)(amp - cur) : strlen(cur);
+        if (len > 0 && len <= 1024) {
+            char pair[1025];
+            memcpy(pair, cur, len);
+            pair[len] = '\0';
+            char *eq = strchr(pair, '=');
+            if (eq) {
+                *eq = '\0';
+                char key[256];
+                if (url_decode(pair, key, sizeof(key)) && strcmp(key, name) == 0) {
+                    return url_decode(eq + 1, out, cap);
+                }
+            }
+        }
+        if (!amp) break;
+        cur = amp + 1;
+    }
+    return 0;
+}
+
+static int admin_get_param(const char *query, const char *json, const char *key,
+                           char *out, size_t cap) {
+    if (query_get_value(query, key, out, cap)) return 1;
+    if (json && json[0]) {
+        const char *val = json_find_value(json, key);
+        if (val && json_extract_scalar(val, out, cap)) return 1;
+    }
+    return 0;
+}
+
+static int copy_admin_json_body(const char *body, size_t body_len, char *out, size_t cap) {
+    out[0] = '\0';
+    if (body_len == 0) return 1;
+    if (body_len >= cap) return 0;
+    memcpy(out, body, body_len);
+    out[body_len] = '\0';
+    return 1;
+}
+
+static void serve_admin_issue(int fd, const char *query, const char *body, size_t body_len) {
+    char json[HTTP_BODY_CAP + 1];
+    if (!copy_admin_json_body(body, body_len, json, sizeof(json))) {
+        send_error(fd, 400, "bad_request", "Corpo JSON muito grande.");
+        return;
+    }
+    char client_id[96];
+    if (!admin_get_param(query, json, "client_id", client_id, sizeof(client_id)) ||
+        !is_valid_client_id(client_id)) {
+        send_error(fd, 400, "invalid_client_id", "client_id inválido (use [A-Za-z0-9_.-], max 64).");
+        return;
+    }
+    int ttl_hours = 24;
+    char ttl_str[64];
+    if (admin_get_param(query, json, "ttl_hours", ttl_str, sizeof(ttl_str))) {
+        uint64_t tv = 0;
+        if (!parse_u64_strict(ttl_str, &tv) || tv < 1 || tv > 8760) {
+            send_error(fd, 400, "invalid_ttl", "ttl_hours deve estar entre 1 e 8760.");
+            return;
+        }
+        ttl_hours = (int)tv;
+    }
+    unsigned char raw[32];
+    if (!random_bytes(raw, sizeof(raw))) {
+        send_error(fd, 500, "rng_error", "Falha ao ler /dev/urandom.");
+        return;
+    }
+    char hex[65];
+    bytes_to_hex(raw, hex);
+    char token[128];
+    snprintf(token, sizeof(token), "%s%s", TOKEN_PREFIX, hex);
+    char hash[65];
+    sha256_hex_string(token, hash);
+
+    int existed = (access(g_token_file, F_OK) == 0);
+    FILE *fp = fopen(g_token_file, "a");
+    if (!fp) {
+        send_error(fd, 500, "token_file_error", "Não foi possível abrir o registro de tokens.");
+        return;
+    }
+    fchmod(fileno(fp), 0600);
+    if (!existed) {
+        fprintf(fp, "# SPHY V2 Bare-Metal token registry (scope %s)\n", TOKEN_SCOPE);
+        fprintf(fp, "# scope|client_id|token_sha256|created_epoch|expires_epoch|revoked\n");
+    }
+    int64_t now = (int64_t)time(NULL);
+    int64_t expires = now + (int64_t)ttl_hours * 3600;
+    fprintf(fp, "%s|%s|%s|%lld|%lld|0\n", TOKEN_SCOPE, client_id, hash,
+            (long long)now, (long long)expires);
+    fclose(fp);
+    token_reload_if_changed();
+
+    char exp_iso[40];
+    format_epoch_utc(expires, exp_iso, sizeof(exp_iso));
+    char resp[1024];
+    snprintf(resp, sizeof(resp),
+        "{\"status\":\"ok\",\"scope\":\"%s\",\"client_id\":\"%s\",\"ttl_hours\":%d,"
+        "\"created_at\":%lld,\"expires_at\":%lld,\"expires_utc\":\"%s\",\"token\":\"%s\"}\n",
+        TOKEN_SCOPE, client_id, ttl_hours, (long long)now, (long long)expires,
+        exp_iso, token);
+    send_json_ok(fd, resp);
+}
+
+static void serve_admin_list(int fd) {
+    token_load();
+    size_t pos = 0;
+    int n = snprintf(g_admin_json, sizeof(g_admin_json),
+                     "{\"status\":\"ok\",\"scope\":\"%s\",\"tokens\":[", TOKEN_SCOPE);
+    if (n < 0 || (size_t)n >= sizeof(g_admin_json)) {
+        send_error(fd, 500, "buffer_error", "Falha ao montar lista de tokens.");
+        return;
+    }
+    pos = (size_t)n;
+    for (int i = 0; i < g_token_count; ++i) {
+        TokenEntry *e = &g_tokens[i];
+        char c_iso[40], e_iso[40], prefix[13];
+        format_epoch_utc(e->created_epoch, c_iso, sizeof(c_iso));
+        format_epoch_utc(e->expires_epoch, e_iso, sizeof(e_iso));
+        copy_string(prefix, sizeof(prefix), e->token_hash_hex);
+        size_t rem = sizeof(g_admin_json) - pos;
+        int w = snprintf(g_admin_json + pos, rem,
+            "%s{\"client_id\":\"%s\",\"created_at\":%lld,\"expires_at\":%lld,"
+            "\"created_utc\":\"%s\",\"expires_utc\":\"%s\",\"revoked\":%s,"
+            "\"hash_prefix\":\"%s\"}",
+            (i > 0) ? "," : "", e->client_id,
+            (long long)e->created_epoch, (long long)e->expires_epoch,
+            c_iso, e_iso, e->revoked ? "true" : "false", prefix);
+        if (w < 0 || (size_t)w >= rem) {
+            send_error(fd, 500, "buffer_error", "Lista de tokens excedeu o buffer.");
+            return;
+        }
+        pos += (size_t)w;
+    }
+    size_t rem = sizeof(g_admin_json) - pos;
+    int w = snprintf(g_admin_json + pos, rem, "]}\n");
+    if (w < 0 || (size_t)w >= rem) {
+        send_error(fd, 500, "buffer_error", "Falha ao finalizar lista de tokens.");
+        return;
+    }
+    send_json_ok(fd, g_admin_json);
+}
+
+static void serve_admin_revoke(int fd, const char *query, const char *body, size_t body_len) {
+    char json[HTTP_BODY_CAP + 1];
+    if (!copy_admin_json_body(body, body_len, json, sizeof(json))) {
+        send_error(fd, 400, "bad_request", "Corpo JSON muito grande.");
+        return;
+    }
+    char client_id[96] = {0};
+    char token_arg[256] = {0};
+    int has_client = admin_get_param(query, json, "client_id", client_id, sizeof(client_id));
+    int has_token = admin_get_param(query, json, "token", token_arg, sizeof(token_arg));
+    if (!has_client && !has_token) {
+        send_error(fd, 400, "invalid_parameters", "Informe client_id ou token para revogar.");
+        return;
+    }
+    if (has_client && !is_valid_client_id(client_id)) {
+        send_error(fd, 400, "invalid_client_id", "client_id inválido.");
+        return;
+    }
+    int changed = 0;
+    char err[256] = {0};
+    if (!revoke_tokens_internal(has_client ? client_id : NULL,
+                                has_token ? token_arg : NULL,
+                                &changed, err, sizeof(err))) {
+        send_error(fd, 500, "revoke_error", err[0] ? err : "Falha ao revogar tokens.");
+        return;
+    }
+    token_reload_if_changed();
+    char resp[256];
+    snprintf(resp, sizeof(resp),
+             "{\"status\":\"ok\",\"scope\":\"%s\",\"revoked\":%d}\n",
+             TOKEN_SCOPE, changed);
+    send_json_ok(fd, resp);
 }
 
 static void sanitize_filename_part(const char *in, char *out, size_t cap) {
@@ -1351,9 +1583,11 @@ typedef struct {
     char method[16];
     char target[2048];
     char auth_header[512];
+    char admin_header[512];
     size_t content_length;
     int header_end;
     int has_auth;
+    int has_admin;
     int chunked;
 } HttpRequest;
 
@@ -1392,6 +1626,9 @@ static int parse_http_headers(const char *buf, size_t header_len, HttpRequest *r
         if (llen >= 14 && ascii_strncasecmp(cur, "Authorization:", 14) == 0) {
             copy_trimmed(cur + 14, llen - 14, req->auth_header, sizeof(req->auth_header));
             req->has_auth = 1;
+        } else if (llen >= 12 && ascii_strncasecmp(cur, "X-Admin-Key:", 12) == 0) {
+            copy_trimmed(cur + 12, llen - 12, req->admin_header, sizeof(req->admin_header));
+            req->has_admin = 1;
         } else if (llen >= 15 && ascii_strncasecmp(cur, "Content-Length:", 15) == 0) {
             char val[64];
             copy_trimmed(cur + 15, llen - 15, val, sizeof(val));
@@ -1531,6 +1768,38 @@ static void handle_client(int fd, int port) {
         return;
     }
 
+    int is_admin_issue = (strcmp(path, "/admin/issue") == 0);
+    int is_admin_list = (strcmp(path, "/admin/list") == 0);
+    int is_admin_revoke = (strcmp(path, "/admin/revoke") == 0);
+    if (is_admin_issue || is_admin_list || is_admin_revoke) {
+        if (!req.has_admin || !authenticate_admin(req.admin_header)) {
+            send_error(fd, 401, "unauthorized_admin", "Chave administrativa ausente ou inválida.");
+            return;
+        }
+        if (is_admin_issue) {
+            if (strcmp(req.method, "POST") != 0) {
+                send_error(fd, 405, "method_not_allowed", "Use POST em /admin/issue.");
+                return;
+            }
+            serve_admin_issue(fd, query, body, body_len);
+            return;
+        }
+        if (is_admin_list) {
+            if (strcmp(req.method, "GET") != 0 && strcmp(req.method, "POST") != 0) {
+                send_error(fd, 405, "method_not_allowed", "Use GET ou POST em /admin/list.");
+                return;
+            }
+            serve_admin_list(fd);
+            return;
+        }
+        if (strcmp(req.method, "POST") != 0) {
+            send_error(fd, 405, "method_not_allowed", "Use POST em /admin/revoke.");
+            return;
+        }
+        serve_admin_revoke(fd, query, body, body_len);
+        return;
+    }
+
     int need_auth = 0;
     int is_generate = is_generate_path(path);
     int is_me = (strcmp(path, "/v1/me") == 0 || strcmp(path, "/whoami") == 0);
@@ -1618,6 +1887,7 @@ typedef struct {
     char host[64];
     int port;
     char token_file[TOKEN_FILE_CAP];
+    char admin_key_file[TOKEN_FILE_CAP];
     char panel_path[PANEL_PATH_CAP];
     char client_id[96];
     char token_arg[256];
@@ -1646,6 +1916,7 @@ static int parse_args(int argc, char **argv, Options *o) {
     o->ttl_hours = 24;
     copy_string(o->host, sizeof(o->host), SERVER_DEFAULT_HOST);
     copy_string(o->token_file, sizeof(o->token_file), "sphy_v2_baremetal_tokens.tsv");
+    copy_string(o->admin_key_file, sizeof(o->admin_key_file), "/var/lib/sphy/sphy_v2_baremetal_admin.sha256");
     copy_string(o->panel_path, sizeof(o->panel_path), "sphy_v2_baremetal_panel.html");
 
     const char *env;
@@ -1657,6 +1928,8 @@ static int parse_args(int argc, char **argv, Options *o) {
     }
     if ((env = getenv("SPHY_V2_BAREMETAL_TOKEN_FILE")) && *env)
         copy_string(o->token_file, sizeof(o->token_file), env);
+    if ((env = getenv("SPHY_V2_BAREMETAL_ADMIN_KEY_FILE")) && *env)
+        copy_string(o->admin_key_file, sizeof(o->admin_key_file), env);
     if ((env = getenv("SPHY_V2_BAREMETAL_PANEL")) && *env)
         copy_string(o->panel_path, sizeof(o->panel_path), env);
 
@@ -1678,6 +1951,8 @@ static int parse_args(int argc, char **argv, Options *o) {
             o->port = (int)p;
         } else if (strcmp(a, "--token-file") == 0 && i + 1 < argc) {
             copy_string(o->token_file, sizeof(o->token_file), argv[++i]);
+        } else if (strcmp(a, "--admin-key-file") == 0 && i + 1 < argc) {
+            copy_string(o->admin_key_file, sizeof(o->admin_key_file), argv[++i]);
         } else if (strcmp(a, "--panel") == 0 && i + 1 < argc) {
             copy_string(o->panel_path, sizeof(o->panel_path), argv[++i]);
         } else if (strcmp(a, "--client-id") == 0 && i + 1 < argc) {
@@ -1723,6 +1998,7 @@ int main(int argc, char **argv) {
     if (parsed == 2) return 0;
 
     copy_string(g_token_file, sizeof(g_token_file), opt.token_file);
+    copy_string(g_admin_key_file, sizeof(g_admin_key_file), opt.admin_key_file);
     copy_string(g_panel_path, sizeof(g_panel_path), opt.panel_path);
 
     if (opt.mode == MODE_ISSUE_TOKEN) {
