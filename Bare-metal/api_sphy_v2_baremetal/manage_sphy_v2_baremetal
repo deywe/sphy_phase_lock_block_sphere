@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Gerenciador do servico sphy_v2_baremetal.service (SPHY V2 Bare-Metal API 9012)
+# Harpia Quantum Deep Tech — Black Swan Research / Deywe Okabe
+# =============================================================================
+set -u
+
+SERVICE="sphy_v2_baremetal.service"
+APP_DIR="/home/ubuntu/api/api_sphy_v2_baremetal"
+BIN="$APP_DIR/sphy_v2_baremetal_server"
+TOKEN_FILE="/var/lib/sphy/sphy_v2_baremetal_tokens.tsv"
+
+need_sudo() {
+    if [ "$(id -u)" -ne 0 ]; then sudo "$@"; else "$@"; fi
+}
+
+issue_token() {
+    read -r -p "client_id: " cid
+    read -r -p "ttl_hours [24]: " ttl
+    ttl="${ttl:-24}"
+    "$BIN" --issue-token --client-id "$cid" --ttl-hours "$ttl" --token-file "$TOKEN_FILE"
+}
+
+list_tokens() {
+    "$BIN" --list-tokens --token-file "$TOKEN_FILE"
+}
+
+revoke_client() {
+    read -r -p "client_id a revogar: " cid
+    "$BIN" --revoke-client --client-id "$cid" --token-file "$TOKEN_FILE"
+}
+
+menu() {
+    echo "=============================================================="
+    echo " SPHY V2 BARE-METAL API (porta 9012) — Harpia Quantum"
+    echo "=============================================================="
+    echo " 1) Iniciar"
+    echo " 2) Parar"
+    echo " 3) Reiniciar"
+    echo " 4) Status"
+    echo " 5) Logs (ultimas 80 linhas)"
+    echo " 6) Emitir token (escopo sphy_v2_baremetal)"
+    echo " 7) Listar tokens"
+    echo " 8) Revogar tokens de um client_id"
+    echo " 9) Sair"
+    echo "=============================================================="
+    read -r -p "Opcao: " op
+    case "$op" in
+        1) need_sudo systemctl start "$SERVICE" && need_sudo systemctl --no-pager --lines=5 status "$SERVICE" ;;
+        2) need_sudo systemctl stop "$SERVICE" ;;
+        3) need_sudo systemctl restart "$SERVICE" && need_sudo systemctl --no-pager --lines=5 status "$SERVICE" ;;
+        4) need_sudo systemctl --no-pager --lines=10 status "$SERVICE" ;;
+        5) need_sudo journalctl -u "$SERVICE" -n 80 --no-pager ;;
+        6) issue_token ;;
+        7) list_tokens ;;
+        8) revoke_client ;;
+        9) exit 0 ;;
+        *) echo "Opcao invalida." ;;
+    esac
+}
+
+if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+    echo "Uso: $0            (menu interativo)"
+    echo "     $0 start|stop|restart|status|logs"
+    echo "     $0 issue-token CLIENT_ID [TTL_HOURS]"
+    echo "     $0 list-tokens"
+    echo "     $0 revoke-client CLIENT_ID"
+    exit 0
+fi
+
+case "${1:-}" in
+    start) need_sudo systemctl start "$SERVICE" ;;
+    stop) need_sudo systemctl stop "$SERVICE" ;;
+    restart) need_sudo systemctl restart "$SERVICE" ;;
+    status) need_sudo systemctl --no-pager --lines=10 status "$SERVICE" ;;
+    logs) need_sudo journalctl -u "$SERVICE" -n 80 --no-pager ;;
+    issue-token)
+        if [ $# -lt 2 ]; then echo "Uso: $0 issue-token CLIENT_ID [TTL_HOURS]"; exit 2; fi
+        "$BIN" --issue-token --client-id "$2" --ttl-hours "${3:-24}" --token-file "$TOKEN_FILE"
+        ;;
+    list-tokens) list_tokens ;;
+    revoke-client)
+        if [ $# -lt 2 ]; then echo "Uso: $0 revoke-client CLIENT_ID"; exit 2; fi
+        "$BIN" --revoke-client --client-id "$2" --token-file "$TOKEN_FILE"
+        ;;
+    "") menu ;;
+    *) echo "Comando invalido: $1"; exit 2 ;;
+esac
