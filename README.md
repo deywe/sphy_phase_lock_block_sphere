@@ -25,6 +25,20 @@ No proprietary parameters, internal calibration constants, or specific productio
 
 ---
 
+## Live API Access (SPHY V2 Bare-Metal)
+
+The hosted verification API is available at:
+
+**https://harpiaq.cloud-ip.cc/api/sphy_v2_baremetal/**
+
+To request an API token for testing, send a direct message on LinkedIn:
+
+**https://www.linkedin.com/in/deywe-okabe-0b53035b/**
+
+The token is issued with the dedicated scope `sphy_v2_baremetal` and must be sent as `Authorization: Bearer <TOKEN>` on protected endpoints. The public zero-math auditor and the full verification instructions are available in [`Bare-metal/api_sphy_v2_baremetal/`](Bare-metal/api_sphy_v2_baremetal/).
+
+---
+
 ## 2. Generic Dynamic Model
 
 ### 2.1 Continuous Plant Under Perturbation
